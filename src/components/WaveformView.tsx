@@ -35,20 +35,25 @@ export const WaveformView: React.FC<WaveformViewProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [dragMode, setDragMode] = useState<DragMode>('none');
   const [hoverSec, setHoverSec] = useState<number | null>(null);
-  const [width, setWidth] = useState(800);
+  const [width, setWidth] = useState(340);
 
-  const height = 188;
+  const height = 172;
   const loopStartSec = sampleRate > 0 ? loopStartSample / sampleRate : 0;
   const loopEndSec = sampleRate > 0 ? loopEndSample / sampleRate : durationSec;
 
-  // 追蹤容器寬度
+  // 追蹤容器寬度（不設超過手機螢幕的最小寬度，防止撐爆）
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+    const measure = () => {
+      const w = Math.max(200, Math.floor(el.getBoundingClientRect().width));
+      if (w > 0) setWidth(w);
+    };
+    measure();
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
-        const w = Math.max(320, Math.floor(entry.contentRect.width));
-        setWidth(w);
+        const w = Math.max(200, Math.floor(entry.contentRect.width));
+        if (w > 0) setWidth(w);
       }
     });
     ro.observe(el);

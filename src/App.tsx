@@ -1199,7 +1199,7 @@ export const App: React.FC = () => {
 
         <div className="topbar-actions">
           {!isAndroidNative && (
-            <button className="btn btn-accent" onClick={() => void handleOpenFolderClick()}>
+            <button className="btn btn-accent desktop-only-btn" onClick={() => void handleOpenFolderClick()}>
               <FolderOpen size={15} />
               <span className="btn-label-full">開啟專輯資料夾</span>
             </button>
