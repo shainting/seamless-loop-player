@@ -27,4 +27,14 @@ npm run build
 
 # 打包 Windows 免安裝可攜版執行檔（輸出至 release/）
 npm run electron:dist
+
+# 同步前端至 Android Capacitor 專案
+npm run android:sync
+
+# 使用本機 Android Studio 開啟 Android 專案
+npm run android:open
 ```
+
+## Android APK 編譯方式
+- **雲端自動編譯（免本機裝 Android Studio / JDK）**：專案已內建 [.github/workflows/build-android.yml](.github/workflows/build-android.yml)，推送至 GitHub 後即可在 Actions 頁面直接下載 `seamless-loop-player-android-apk`（內含 `無縫循環播放器-debug.apk`）。
+- **本機編譯**：安裝 JDK 21 與 Android Studio 後，執行 `npm run android:sync` 再以 Android Studio 開啟 `android/` 即可建置 APK。

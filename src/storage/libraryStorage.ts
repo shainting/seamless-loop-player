@@ -1,6 +1,8 @@
 import type { LibraryState, PersistedTrackEntry, TrackCategory, TrackItem } from '../types/audio';
+import { isNativeMobile, readNativeJsonFile, writeNativeJsonFile } from './mobileAudioStore';
 
 const LIBRARY_STORAGE_KEY = 'jrpg_bgm_library_v1';
+const NATIVE_LIBRARY_FILE = 'library.json';
 
 export const CATEGORY_COLORS = [
   '#10b981', // 翡翠綠
@@ -35,6 +37,7 @@ export function serializeTrackToEntry(t: TrackItem): PersistedTrackEntry {
     name: t.name,
     fileSize: t.fileSize,
     filePath: t.filePath,
+    cachedAudioKey: t.cachedAudioKey,
     categoryId: t.categoryId,
     durationSec: t.durationSec,
     sampleRate: t.sampleRate,
@@ -42,20 +45,23 @@ export function serializeTrackToEntry(t: TrackItem): PersistedTrackEntry {
   };
 }
 
+function normalizeLibrary(parsed: Partial<LibraryState> | null | undefined): LibraryState {
+  return {
+    version: 1,
+    categories: Array.isArray(parsed?.categories) ? parsed.categories : [],
+    tracks: Array.isArray(parsed?.tracks) ? parsed.tracks : [],
+    lastActiveTrackId: typeof parsed?.lastActiveTrackId === 'string' ? parsed.lastActiveTrackId : null,
+    selectedCategoryFilter:
+      typeof parsed?.selectedCategoryFilter === 'string' ? parsed.selectedCategoryFilter : 'all',
+    updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+  };
+}
+
 export function loadLocalLibrary(): LibraryState {
   try {
     const raw = localStorage.getItem(LIBRARY_STORAGE_KEY);
     if (!raw) return createEmptyLibrary();
-    const parsed = JSON.parse(raw) as Partial<LibraryState>;
-    return {
-      version: 1,
-      categories: Array.isArray(parsed.categories) ? parsed.categories : [],
-      tracks: Array.isArray(parsed.tracks) ? parsed.tracks : [],
-      lastActiveTrackId: typeof parsed.lastActiveTrackId === 'string' ? parsed.lastActiveTrackId : null,
-      selectedCategoryFilter:
-        typeof parsed.selectedCategoryFilter === 'string' ? parsed.selectedCategoryFilter : 'all',
-      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
-    };
+    return normalizeLibrary(JSON.parse(raw) as Partial<LibraryState>);
   } catch {
     return createEmptyLibrary();
   }
@@ -63,35 +69,52 @@ export function loadLocalLibrary(): LibraryState {
 
 export async function hydrateLibraryState(): Promise<LibraryState> {
   const local = loadLocalLibrary();
-  if (!window.desktopApi?.isElectron) return local;
 
-  try {
-    const disk = await window.desktopApi.loadLibrary();
-    if (!disk) {
-      // 若磁碟尚無紀錄但 localStorage 有，回存一份到磁碟
-      if (local.tracks.length > 0 || local.categories.length > 0) {
-        void window.desktopApi.saveLibrary(local);
+  // 1. Electron 桌面版：優先從 userData/library.json 還原
+  if (window.desktopApi?.isElectron) {
+    try {
+      const disk = await window.desktopApi.loadLibrary();
+      if (!disk) {
+        if (local.tracks.length > 0 || local.categories.length > 0) {
+          void window.desktopApi.saveLibrary(local);
+        }
+        return local;
       }
+      const normalized = normalizeLibrary(disk);
+      try {
+        localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(normalized));
+      } catch {
+        // ignore
+      }
+      return normalized;
+    } catch {
       return local;
     }
-    const normalized: LibraryState = {
-      version: 1,
-      categories: Array.isArray(disk.categories) ? disk.categories : [],
-      tracks: Array.isArray(disk.tracks) ? disk.tracks : [],
-      lastActiveTrackId: typeof disk.lastActiveTrackId === 'string' ? disk.lastActiveTrackId : null,
-      selectedCategoryFilter:
-        typeof disk.selectedCategoryFilter === 'string' ? disk.selectedCategoryFilter : 'all',
-      updatedAt: typeof disk.updatedAt === 'string' ? disk.updatedAt : new Date().toISOString(),
-    };
-    try {
-      localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(normalized));
-    } catch {
-      // ignore
-    }
-    return normalized;
-  } catch {
-    return local;
   }
+
+  // 2. Android Capacitor App：優先從 App 內部儲存 Directory.Data/library.json 還原
+  if (isNativeMobile()) {
+    try {
+      const disk = await readNativeJsonFile<Partial<LibraryState>>(NATIVE_LIBRARY_FILE);
+      if (!disk) {
+        if (local.tracks.length > 0 || local.categories.length > 0) {
+          void writeNativeJsonFile(NATIVE_LIBRARY_FILE, local);
+        }
+        return local;
+      }
+      const normalized = normalizeLibrary(disk);
+      try {
+        localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(normalized));
+      } catch {
+        // ignore
+      }
+      return normalized;
+    } catch {
+      return local;
+    }
+  }
+
+  return local;
 }
 
 export function saveLibraryState(state: LibraryState): void {
@@ -107,5 +130,7 @@ export function saveLibraryState(state: LibraryState): void {
   }
   if (window.desktopApi?.isElectron) {
     void window.desktopApi.saveLibrary(payload);
+  } else if (isNativeMobile()) {
+    void writeNativeJsonFile(NATIVE_LIBRARY_FILE, payload);
   }
 }

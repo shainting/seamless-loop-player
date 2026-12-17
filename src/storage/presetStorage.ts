@@ -1,6 +1,8 @@
 import type { SavedLoopPreset } from '../types/audio';
+import { isNativeMobile, readNativeJsonFile, writeNativeJsonFile } from './mobileAudioStore';
 
 const STORAGE_KEY = 'jrpg_bgm_loop_presets_v1';
+const NATIVE_PRESETS_FILE = 'loop-presets.json';
 
 export function makeTrackKey(fileName: string, fileSize: number): string {
   return `${fileName}::${fileSize}`;
@@ -22,32 +24,55 @@ function writePresetsEverywhere(all: Record<string, SavedLoopPreset>): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
   } catch {
-    // 忽略瀏覽器儲存容量錯誤
+    // ignore
   }
   if (window.desktopApi?.isElectron) {
     void window.desktopApi.savePresets(all);
+  } else if (isNativeMobile()) {
+    void writeNativeJsonFile(NATIVE_PRESETS_FILE, all);
   }
 }
 
-/** 在 Electron 桌面啟動時，從本機 userData/loop-presets.json 載入並合併既有記憶設定 */
+function mergePresetMaps(
+  local: Record<string, SavedLoopPreset>,
+  disk: Record<string, SavedLoopPreset>,
+): Record<string, SavedLoopPreset> {
+  const merged: Record<string, SavedLoopPreset> = { ...local, ...disk };
+  for (const key of Object.keys(local)) {
+    if (disk[key] && local[key].updatedAt > disk[key].updatedAt) {
+      merged[key] = local[key];
+    }
+  }
+  return merged;
+}
+
+/** 啟動時從 Electron 本機檔或 Android 內部儲存同步載入記憶設定 */
 export async function hydrateDesktopPresets(): Promise<Record<string, SavedLoopPreset>> {
   const local = loadAllPresets();
-  if (!window.desktopApi?.isElectron) return local;
 
-  try {
-    const disk = await window.desktopApi.loadPresets();
-    const merged: Record<string, SavedLoopPreset> = { ...local, ...disk };
-    // 若兩邊都有同一首，保留較新的一筆
-    for (const key of Object.keys(local)) {
-      if (disk[key] && local[key].updatedAt > disk[key].updatedAt) {
-        merged[key] = local[key];
-      }
+  if (window.desktopApi?.isElectron) {
+    try {
+      const disk = await window.desktopApi.loadPresets();
+      const merged = mergePresetMaps(local, disk);
+      writePresetsEverywhere(merged);
+      return merged;
+    } catch {
+      return local;
     }
-    writePresetsEverywhere(merged);
-    return merged;
-  } catch {
-    return local;
   }
+
+  if (isNativeMobile()) {
+    try {
+      const disk = await readNativeJsonFile<Record<string, SavedLoopPreset>>(NATIVE_PRESETS_FILE);
+      const merged = mergePresetMaps(local, disk ?? {});
+      writePresetsEverywhere(merged);
+      return merged;
+    } catch {
+      return local;
+    }
+  }
+
+  return local;
 }
 
 export function savePreset(preset: SavedLoopPreset): Record<string, SavedLoopPreset> {

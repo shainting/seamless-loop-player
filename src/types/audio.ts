@@ -74,6 +74,8 @@ export interface PersistedTrackEntry {
   name: string;
   fileSize: number;
   filePath?: string;
+  /** Android App 內部儲存或瀏覽器 IndexedDB 的快取鍵值 */
+  cachedAudioKey?: string;
   categoryId: string | null;
   durationSec?: number;
   sampleRate?: number;
@@ -102,6 +104,8 @@ export interface TrackItem {
   file?: File;
   /** Electron 本機檔案絕對路徑（按需讀取以節省記憶體） */
   filePath?: string;
+  /** Android App 內部儲存或瀏覽器 IndexedDB 的快取鍵值 */
+  cachedAudioKey?: string;
   status: 'idle' | 'decoding' | 'analyzing' | 'ready' | 'error';
   progress?: number;
   progressStage?: string;

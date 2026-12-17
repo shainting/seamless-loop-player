@@ -4,6 +4,16 @@ dist/
 release/
 *.tsbuildinfo
 
+# Android Gradle 建置快取與暫存
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/captures/
+android/app/src/main/assets/public/
+*.apk
+*.aab
+
 # 測試與個人音檔（避免將大型或版權音訊提交至版本庫）
 *.mp3
 *.wav

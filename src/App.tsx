@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { App as CapacitorApp } from '@capacitor/app';
 import {
   AudioLines,
   BookmarkCheck,
@@ -8,6 +9,7 @@ import {
   FolderOpen,
   FolderPlus,
   FolderUp,
+  ListMusic,
   Lock,
   Magnet,
   Pause,
@@ -16,6 +18,8 @@ import {
   Repeat,
   RotateCcw,
   Scissors,
+  SkipBack,
+  SkipForward,
   Unlock,
   Upload,
   Volume2,
@@ -59,6 +63,18 @@ import {
   saveLibraryState,
   serializeTrackToEntry,
 } from './storage/libraryStorage';
+import {
+  cacheImportedAudio,
+  deleteCachedAudio,
+  isNativeMobile,
+  readCachedAudio,
+  shareWavOnAndroid,
+} from './storage/mobileAudioStore';
+import {
+  stopBackgroundPlaybackService,
+  subscribeMediaRemoteActions,
+  syncBackgroundPlaybackState,
+} from './native/backgroundAudio';
 import { WaveformView } from './components/WaveformView';
 import { SeamInspector } from './components/SeamInspector';
 import { PlaylistSidebar, TRACK_DRAG_MIME } from './components/PlaylistSidebar';
@@ -81,6 +97,7 @@ interface FolderImportSuggestion {
 
 export const App: React.FC = () => {
   const isElectron = Boolean(window.desktopApi?.isElectron);
+  const isAndroidNative = isNativeMobile();
 
   const playerRef = useRef<SeamlessLoopPlayer | null>(null);
   const workerRef = useRef<Worker | null>(null);
@@ -97,6 +114,7 @@ export const App: React.FC = () => {
   const [activeTrackId, setActiveTrackId] = useState<string | null>(null);
   const [presets, setPresets] = useState<Record<string, SavedLoopPreset>>(() => loadAllPresets());
   const [folderSuggestion, setFolderSuggestion] = useState<FolderImportSuggestion | null>(null);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
 
   const [snapshot, setSnapshot] = useState<PlaybackSnapshot>(DEFAULT_SNAPSHOT);
   const [volume, setVolume] = useState(0.85);
@@ -117,6 +135,17 @@ export const App: React.FC = () => {
     () => tracks.find((t) => t.id === activeTrackId) ?? null,
     [tracks, activeTrackId],
   );
+
+  // 目前分類篩選下的可切換曲目序列（供上一首／下一首與鎖屏按鈕使用）
+  const filteredNavTracks = useMemo(() => {
+    const validIds = new Set(categories.map((c) => c.id));
+    return tracks.filter((t) => {
+      const eff = t.categoryId && validIds.has(t.categoryId) ? t.categoryId : null;
+      if (selectedCategoryFilter === 'all') return true;
+      if (selectedCategoryFilter === 'uncategorized') return eff === null;
+      return eff === selectedCategoryFilter;
+    });
+  }, [tracks, categories, selectedCategoryFilter]);
 
   const activeBuffer = activeTrack ? audioBufferCacheRef.current.get(activeTrack.id) ?? null : null;
   const activePeaks = activeTrack ? peaksCacheRef.current.get(activeTrack.id) ?? null : null;
@@ -164,12 +193,29 @@ export const App: React.FC = () => {
     playerRef.current?.setLoopEnabled(loopEnabled);
   }, [loopEnabled]);
 
+  // 同步系統媒體通知列與 Android 背景前景服務
+  useEffect(() => {
+    if (!activeTrack) {
+      void stopBackgroundPlaybackService();
+      return;
+    }
+    const subtitle = loopEnabled
+      ? snapshot.loopCount > 0
+        ? `無縫循環中 · 第 ${snapshot.loopCount + 1} 輪`
+        : '無縫循環模式'
+      : '原曲完整模式';
+    void syncBackgroundPlaybackState({
+      title: activeTrack.name,
+      subtitle,
+      isPlaying: snapshot.isPlaying,
+    });
+  }, [activeTrack, snapshot.isPlaying, snapshot.loopCount, loopEnabled]);
+
   // 只要歌單、分類、篩選或選中曲目變動，就持久化至本機 library.json / localStorage
   useEffect(() => {
     if (!libraryHydratedRef.current) return;
-    // 在純網頁模式下，沒有 filePath 的 File 物件重開瀏覽器無法重新讀取，只保留分類或有路徑的項目
     const persistableTracks = tracks
-      .filter((t) => Boolean(t.filePath))
+      .filter((t) => Boolean(t.filePath || t.cachedAudioKey))
       .map(serializeTrackToEntry);
 
     saveLibraryState({
@@ -261,8 +307,9 @@ export const App: React.FC = () => {
 
   // 載入並分析指定曲目
   const activateAndPrepareTrack = useCallback(
-    async (track: TrackItem, forceReanalyze = false) => {
+    async (track: TrackItem, forceReanalyze = false, autoPlayAfterLoad = false) => {
       setActiveTrackId(track.id);
+      setMobileDrawerOpen(false);
       const player = playerRef.current;
       if (!player) return;
 
@@ -280,6 +327,8 @@ export const App: React.FC = () => {
         try {
           let arrayBuf: ArrayBuffer;
           let size = track.fileSize;
+          let cachedKey = track.cachedAudioKey;
+
           if (track.filePath && window.desktopApi) {
             const bytes = await window.desktopApi.readAudioFile(track.filePath);
             arrayBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
@@ -287,6 +336,21 @@ export const App: React.FC = () => {
           } else if (track.file) {
             arrayBuf = await track.file.arrayBuffer();
             size = track.file.size;
+            // 自動快取至 Android App 內部儲存（或瀏覽器 IndexedDB），讓重開 App 可還原
+            if (!cachedKey && !window.desktopApi) {
+              try {
+                cachedKey = await cacheImportedAudio(track.id, track.name, arrayBuf);
+              } catch {
+                // 儲存空間不足時仍可當次播放
+              }
+            }
+          } else if (cachedKey) {
+            const restored = await readCachedAudio(cachedKey);
+            if (!restored) {
+              throw new Error('內部快取音檔已遺失，請重新匯入此曲目');
+            }
+            arrayBuf = restored;
+            size = restored.byteLength;
           } else {
             throw new Error('找不到本機音檔（檔案可能已移動或刪除）');
           }
@@ -301,6 +365,7 @@ export const App: React.FC = () => {
             ...track,
             fileSize: size,
             trackKey: resolvedKey,
+            cachedAudioKey: cachedKey,
             durationSec: decodedBuffer.duration,
             sampleRate: decodedBuffer.sampleRate,
             channels: decodedBuffer.numberOfChannels,
@@ -313,6 +378,7 @@ export const App: React.FC = () => {
                     ...t,
                     fileSize: size,
                     trackKey: resolvedKey,
+                    cachedAudioKey: cachedKey,
                     durationSec: decodedBuffer.duration,
                     sampleRate: decodedBuffer.sampleRate,
                     channels: decodedBuffer.numberOfChannels,
@@ -336,6 +402,9 @@ export const App: React.FC = () => {
       if (!forceReanalyze && track.analysis && track.activeLoopStartSample !== undefined && track.activeLoopEndSample !== undefined) {
         player.loadBuffer(buffer, track.activeLoopStartSample, track.activeLoopEndSample, track.crossfadeMs);
         setSnapshot(player.getSnapshot());
+        if (autoPlayAfterLoad) {
+          await player.play(0);
+        }
         return;
       }
 
@@ -344,6 +413,9 @@ export const App: React.FC = () => {
       const initFade = savedPreset ? savedPreset.crossfadeMs : 0;
       player.loadBuffer(buffer, initStart, initEnd, initFade);
       setSnapshot(player.getSnapshot());
+      if (autoPlayAfterLoad) {
+        await player.play(0);
+      }
 
       setTracks((prev) =>
         prev.map((t) =>
@@ -411,7 +483,7 @@ export const App: React.FC = () => {
         });
 
         if (savedPreset) {
-          showToast(`已套用本機記憶的 Loop 點：${track.name}`);
+          showToast(`已套用記憶的 Loop 點：${track.name}`);
         } else if (topCandidate) {
           showToast(
             `自動分析完成（${analysis.elapsedMs}ms）：匹配度 ${topCandidate.confidenceScore} 分`,
@@ -462,6 +534,7 @@ export const App: React.FC = () => {
           name: entry.name,
           fileSize: entry.fileSize,
           filePath: entry.filePath,
+          cachedAudioKey: entry.cachedAudioKey,
           categoryId:
             entry.categoryId && validCategoryIds.has(entry.categoryId)
               ? entry.categoryId
@@ -479,11 +552,10 @@ export const App: React.FC = () => {
       setTracks(restoredTracks);
       libraryHydratedRef.current = true;
 
-      // 自動還原上次正在檢視的曲目（靜音待命，不主動出聲）
       if (restoredTracks.length > 0) {
         const target =
           restoredTracks.find((t) => t.id === savedLib.lastActiveTrackId) ?? restoredTracks[0];
-        if (target && target.filePath && window.desktopApi) {
+        if (target && (target.filePath || target.cachedAudioKey)) {
           void activateAndPrepareTrack(target);
         }
       }
@@ -493,10 +565,41 @@ export const App: React.FC = () => {
       cancelled = true;
       player.dispose();
       workerRef.current?.terminate();
+      void stopBackgroundPlaybackService();
     };
   }, [activateAndPrepareTrack]);
 
-  // 取得目前匯入新曲目時應套用的預設分類（若正檢視某個自訂分類，直接歸入該分類）
+  // Android 返回鍵處理：先收合抽屜，否則縮到背景繼續播歌不中斷
+  useEffect(() => {
+    if (!isAndroidNative) return;
+    let disposed = false;
+    let handle: { remove: () => Promise<void> } | null = null;
+
+    void CapacitorApp.addListener('backButton', () => {
+      if (mobileDrawerOpen) {
+        setMobileDrawerOpen(false);
+        return;
+      }
+      if (playerRef.current?.getSnapshot().isPlaying) {
+        void CapacitorApp.minimizeApp();
+      } else {
+        void CapacitorApp.exitApp();
+      }
+    }).then((h) => {
+      if (disposed) {
+        void h.remove();
+      } else {
+        handle = h;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      if (handle) void handle.remove();
+    };
+  }, [isAndroidNative, mobileDrawerOpen]);
+
+  // 取得目前匯入新曲目時應套用的預設分類
   const getDefaultCategoryForImport = useCallback((): string | null => {
     if (
       selectedCategoryFilter !== 'all' &&
@@ -640,9 +743,9 @@ export const App: React.FC = () => {
     [activateAndPrepareTrack, getDefaultCategoryForImport, showToast, tracks],
   );
 
-  // 新增瀏覽器 File 物件清單
+  // 新增 Android / 網頁 File 物件清單，並自動寫入內部快取讓重開 App 可還原
   const addFiles = useCallback(
-    (files: FileList | File[]) => {
+    async (files: FileList | File[]) => {
       const audioFiles = Array.from(files).filter((f) =>
         f.type.startsWith('audio/') || /\.(mp3|wav|flac|ogg|m4a|aac|opus)$/i.test(f.name),
       );
@@ -655,24 +758,56 @@ export const App: React.FC = () => {
       audioFiles.sort((a, b) => collator.compare(a.name, b.name));
 
       const targetCatId = getDefaultCategoryForImport();
-      const newItems: TrackItem[] = audioFiles.map((file, idx) => ({
-        id: `track-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-        trackKey: makeTrackKey(file.name, file.size),
-        name: file.name,
-        fileSize: file.size,
-        file,
-        categoryId: targetCatId,
-        status: 'idle',
-        crossfadeMs: 0,
-      }));
+      const existingKeys = new Set(tracks.map((t) => t.trackKey));
+
+      const newItems: TrackItem[] = [];
+      for (let idx = 0; idx < audioFiles.length; idx++) {
+        const file = audioFiles[idx];
+        const key = makeTrackKey(file.name, file.size);
+        if (existingKeys.has(key)) continue;
+        existingKeys.add(key);
+
+        const id = `track-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+        newItems.push({
+          id,
+          trackKey: key,
+          name: file.name,
+          fileSize: file.size,
+          file,
+          categoryId: targetCatId,
+          status: 'idle',
+          crossfadeMs: 0,
+        });
+      }
+
+      if (newItems.length === 0) {
+        showToast('選取的曲目已在播放清單中');
+        return;
+      }
 
       setTracks((prev) => [...prev, ...newItems]);
       void activateAndPrepareTrack(newItems[0]);
+
       if (newItems.length > 1) {
-        showToast(`已匯入 ${newItems.length} 首曲目至播放清單`);
+        showToast(`已匯入 ${newItems.length} 首曲目，正在背景快取供離線記憶...`);
+      }
+
+      // 背景將其餘匯入的曲目也寫入 App 內部儲存（第 0 首已由 activateAndPrepareTrack 寫入）
+      for (let i = 1; i < newItems.length; i++) {
+        const item = newItems[i];
+        if (!item.file) continue;
+        try {
+          const ab = await item.file.arrayBuffer();
+          const cachedKey = await cacheImportedAudio(item.id, item.name, ab);
+          setTracks((prev) =>
+            prev.map((t) => (t.id === item.id ? { ...t, cachedAudioKey: cachedKey } : t)),
+          );
+        } catch {
+          // 忽略單檔快取錯誤
+        }
       }
     },
-    [activateAndPrepareTrack, getDefaultCategoryForImport, showToast],
+    [activateAndPrepareTrack, getDefaultCategoryForImport, showToast, tracks],
   );
 
   // 開啟音檔
@@ -694,6 +829,9 @@ export const App: React.FC = () => {
       } else if (result) {
         showToast('此資料夾內找不到支援的音訊檔案');
       }
+    } else if (isAndroidNative) {
+      // Android WebView 不支援 webkitdirectory，改開多選音檔選擇器
+      fileInputRef.current?.click();
     } else {
       folderInputRef.current?.click();
     }
@@ -718,7 +856,6 @@ export const App: React.FC = () => {
         .filter((p) => p.length > 0);
       if (rawPaths.length > 0) {
         const expanded = await window.desktopApi.expandPaths(rawPaths);
-        // 若只拖放一個資料夾，順手取得資料夾名提供一鍵建分類提示
         const folderHint =
           rawPaths.length === 1 && expanded.length > 1
             ? rawPaths[0].split(/[\\/]/).filter(Boolean).pop()
@@ -727,7 +864,7 @@ export const App: React.FC = () => {
         return;
       }
     }
-    addFiles(fileList);
+    await addFiles(fileList);
   };
 
   // 更新目前曲目的 Loop 點與 Crossfade
@@ -813,7 +950,7 @@ export const App: React.FC = () => {
     showToast(`已切換候選區間（${formatTime(cand.loopStartSec, true)} → ${formatTime(cand.loopEndSec, true)}）`);
   };
 
-  // 播放控制
+  // 播放與上下首切換
   const handleTogglePlay = useCallback(() => {
     const player = playerRef.current;
     if (!player || !activeBuffer) return;
@@ -835,6 +972,38 @@ export const App: React.FC = () => {
     void playerRef.current.previewLoopSeam(leadInSec);
   }, [activeBuffer, leadInSec]);
 
+  const handleStepTrack = useCallback(
+    (delta: 1 | -1) => {
+      const list = filteredNavTracks.length > 0 ? filteredNavTracks : tracks;
+      if (list.length <= 1) return;
+      const curIdx = list.findIndex((t) => t.id === activeTrackId);
+      const nextIdx =
+        curIdx < 0 ? 0 : (curIdx + delta + list.length) % list.length;
+      const shouldAutoPlay = Boolean(playerRef.current?.getSnapshot().isPlaying);
+      void activateAndPrepareTrack(list[nextIdx], false, shouldAutoPlay);
+    },
+    [activateAndPrepareTrack, activeTrackId, filteredNavTracks, tracks],
+  );
+
+  // 監聽鎖屏／通知列媒體控制按鈕事件
+  useEffect(() => {
+    return subscribeMediaRemoteActions((action) => {
+      const player = playerRef.current;
+      if (action === 'play') {
+        void player?.play();
+      } else if (action === 'pause') {
+        player?.pause();
+      } else if (action === 'stop') {
+        player?.pause();
+        void stopBackgroundPlaybackService();
+      } else if (action === 'next') {
+        handleStepTrack(1);
+      } else if (action === 'previous') {
+        handleStepTrack(-1);
+      }
+    });
+  }, [handleStepTrack]);
+
   // 鍵盤快捷鍵（Space 播放暫停、P 試聽接點）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -852,7 +1021,7 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handlePreviewSeam, handleTogglePlay]);
 
-  // 儲存 WAV Blob
+  // 儲存 WAV Blob（Electron 原生另存 / Android 原生分享儲存 / 網頁下載）
   const saveWavBlob = async (blob: Blob, defaultName: string, successLabel: string) => {
     if (window.desktopApi) {
       const ab = await blob.arrayBuffer();
@@ -860,6 +1029,9 @@ export const App: React.FC = () => {
       if (res.saved && res.filePath) {
         showToast(`${successLabel}：${res.filePath}`);
       }
+    } else if (isAndroidNative) {
+      await shareWavOnAndroid(blob, defaultName);
+      showToast(`${successLabel}（已開啟系統儲存／分享）`);
     } else {
       triggerBlobDownload(blob, defaultName);
       showToast(successLabel);
@@ -910,11 +1082,16 @@ export const App: React.FC = () => {
     }, 30);
   };
 
-  // 移除單首或多首曲目
+  // 移除單首或多首曲目（同步釋放內部音檔快取）
   const handleRemoveTracks = useCallback(
     (ids: string[]) => {
       if (ids.length === 0) return;
       const idSet = new Set(ids);
+      for (const t of tracks) {
+        if (idSet.has(t.id) && t.cachedAudioKey) {
+          void deleteCachedAudio(t.cachedAudioKey);
+        }
+      }
       for (const id of ids) {
         audioBufferCacheRef.current.delete(id);
         peaksCacheRef.current.delete(id);
@@ -926,7 +1103,7 @@ export const App: React.FC = () => {
       setTracks((prev) => prev.filter((t) => !idSet.has(t.id)));
       showToast(ids.length > 1 ? `已從清單移除 ${ids.length} 首曲目` : '已從清單移除曲目');
     },
-    [activeTrackId, showToast],
+    [activeTrackId, showToast, tracks],
   );
 
   // 清除記憶並重新自動分析
@@ -965,6 +1142,10 @@ export const App: React.FC = () => {
   const curEndSec = curEndSample / sr;
   const curLoopLenSec = Math.max(0, curEndSec - curStartSec);
   const isPresetSaved = activeTrack ? Boolean(presets[activeTrack.trackKey]) : false;
+  const progressPct =
+    activeTrack?.durationSec && activeTrack.durationSec > 0
+      ? Math.min(100, (snapshot.currentTimeSec / activeTrack.durationSec) * 100)
+      : 0;
 
   const oggSnippet = useMemo(() => {
     if (!activeTrack || curEndSample <= curStartSample) return '';
@@ -973,9 +1154,8 @@ export const App: React.FC = () => {
 
   return (
     <div
-      className={`app-shell ${isDragOver ? 'drag-over' : ''}`}
+      className={`app-shell ${isDragOver ? 'drag-over' : ''} ${activeTrack ? 'has-mobile-bar' : ''}`}
       onDragOver={(e) => {
-        // 內部拖曳曲目到分類膠囊時，不要跳出全頁檔案匯入遮罩
         if (e.dataTransfer.types.includes(TRACK_DRAG_MIME)) return;
         e.preventDefault();
         setIsDragOver(true);
@@ -995,6 +1175,15 @@ export const App: React.FC = () => {
       {/* 頂部導覽列 */}
       <header className="topbar">
         <div className="brand">
+          <button
+            className="btn btn-secondary mobile-drawer-toggle"
+            onClick={() => setMobileDrawerOpen(true)}
+            aria-label="開啟播放清單與分類"
+          >
+            <ListMusic size={17} />
+            <span>歌單 ({tracks.length})</span>
+          </button>
+
           <div className="brand-icon">
             <AudioLines size={20} />
           </div>
@@ -1002,19 +1191,22 @@ export const App: React.FC = () => {
             <h1>
               無縫循環播放器
               {isElectron && <span className="desktop-pill">Desktop</span>}
+              {isAndroidNative && <span className="desktop-pill">Android</span>}
             </h1>
             <p className="brand-sub">自動偵測 Intro + Loop Body · Sample 級精準無縫循環 · 歌單與分類本機記憶</p>
           </div>
         </div>
 
         <div className="topbar-actions">
-          <button className="btn btn-accent" onClick={() => void handleOpenFolderClick()}>
-            <FolderOpen size={15} />
-            開啟專輯資料夾
-          </button>
+          {!isAndroidNative && (
+            <button className="btn btn-accent" onClick={() => void handleOpenFolderClick()}>
+              <FolderOpen size={15} />
+              <span className="btn-label-full">開啟專輯資料夾</span>
+            </button>
+          )}
           <button className="btn btn-primary" onClick={() => void handleOpenFilesClick()}>
             <FolderUp size={15} />
-            匯入音檔
+            <span>匯入音檔</span>
           </button>
           <input
             ref={fileInputRef}
@@ -1023,7 +1215,7 @@ export const App: React.FC = () => {
             multiple
             hidden
             onChange={(e) => {
-              if (e.target.files?.length) addFiles(e.target.files);
+              if (e.target.files?.length) void addFiles(e.target.files);
               e.target.value = '';
             }}
           />
@@ -1034,12 +1226,12 @@ export const App: React.FC = () => {
             multiple
             hidden
             onChange={(e) => {
-              if (e.target.files?.length) addFiles(e.target.files);
+              if (e.target.files?.length) void addFiles(e.target.files);
               e.target.value = '';
             }}
           />
           <button
-            className="btn btn-ghost"
+            className="btn btn-ghost desktop-only-btn"
             onClick={handleExportPresetsJson}
             title="將所有記憶的 Loop 點匯出為 JSON 備份"
           >
@@ -1047,7 +1239,7 @@ export const App: React.FC = () => {
             匯出設定 ({Object.keys(presets).length})
           </button>
           <button
-            className="btn btn-ghost"
+            className="btn btn-ghost desktop-only-btn"
             onClick={() => presetImportRef.current?.click()}
             title="匯入先前備份的 Loop 點 JSON 設定"
           >
@@ -1081,25 +1273,45 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* 主體雙欄 */}
-      <div className="main-layout">
-        {/* 左側：分類 + 播放清單 */}
-        <PlaylistSidebar
-          tracks={tracks}
-          categories={categories}
-          selectedCategoryFilter={selectedCategoryFilter}
-          activeTrackId={activeTrackId}
-          presets={presets}
-          onSelectCategoryFilter={setSelectedCategoryFilter}
-          onCreateCategory={handleCreateCategory}
-          onRenameCategory={handleRenameCategory}
-          onDeleteCategory={handleDeleteCategory}
-          onAssignTracksCategory={handleAssignTracksCategory}
-          onRemoveTracks={handleRemoveTracks}
-          onSelectTrack={(t) => void activateAndPrepareTrack(t)}
-          onOpenFiles={() => void handleOpenFilesClick()}
-          onOpenFolder={() => void handleOpenFolderClick()}
+      {/* 手機抽屜遮罩 */}
+      {mobileDrawerOpen && (
+        <div
+          className="drawer-backdrop"
+          onClick={() => setMobileDrawerOpen(false)}
+          aria-hidden="true"
         />
+      )}
+
+      {/* 主體雙欄（手機上側邊欄轉為左滑抽屜） */}
+      <div className="main-layout">
+        <div className={`sidebar-container ${mobileDrawerOpen ? 'is-open' : ''}`}>
+          <div className="mobile-drawer-header">
+            <span>分類與播放清單</span>
+            <button
+              className="icon-btn"
+              onClick={() => setMobileDrawerOpen(false)}
+              aria-label="關閉清單"
+            >
+              <X size={18} />
+            </button>
+          </div>
+          <PlaylistSidebar
+            tracks={tracks}
+            categories={categories}
+            selectedCategoryFilter={selectedCategoryFilter}
+            activeTrackId={activeTrackId}
+            presets={presets}
+            onSelectCategoryFilter={setSelectedCategoryFilter}
+            onCreateCategory={handleCreateCategory}
+            onRenameCategory={handleRenameCategory}
+            onDeleteCategory={handleDeleteCategory}
+            onAssignTracksCategory={handleAssignTracksCategory}
+            onRemoveTracks={handleRemoveTracks}
+            onSelectTrack={(t) => void activateAndPrepareTrack(t)}
+            onOpenFiles={() => void handleOpenFilesClick()}
+            onOpenFolder={() => void handleOpenFolderClick()}
+          />
+        </div>
 
         {/* 右側：波形、控制列、微調與候選、匯出 */}
         <main className="workspace">
@@ -1107,17 +1319,19 @@ export const App: React.FC = () => {
             <section className="hero-empty">
               <div className="hero-card">
                 <AudioLines size={44} className="hero-icon" />
-                <h2>準備好體驗大廠級 OST 無縫循環了嗎？</h2>
+                <h2>歡迎使用無縫循環播放器</h2>
                 <p>
-                  拖放任何遊戲原聲帶音檔或整個專輯資料夾進來，系統會自動記住你的歌單與分類，
-                  並透過「頻譜自相似掃描 + 雙聲道 Sample 級波形互相關」精準找出 <strong>Intro → Loop Body</strong>，避開尾端 Fade-out。
+                  匯入音檔即可自動分析 <strong>Intro → Loop Body</strong>，避開商業專輯尾端的 Fade-out，
+                  並自動記住你的歌單、自訂分類與每首曲目的循環點。
                 </p>
                 <div className="hero-actions">
-                  <button className="btn btn-accent btn-lg" onClick={() => void handleOpenFolderClick()}>
-                    <FolderOpen size={17} /> 開啟專輯資料夾
-                  </button>
+                  {!isAndroidNative && (
+                    <button className="btn btn-accent btn-lg" onClick={() => void handleOpenFolderClick()}>
+                      <FolderOpen size={17} /> 開啟專輯資料夾
+                    </button>
+                  )}
                   <button className="btn btn-primary btn-lg" onClick={() => void handleOpenFilesClick()}>
-                    <FolderUp size={17} /> 選擇本機音檔
+                    <FolderUp size={17} /> 選擇音檔匯入
                   </button>
                 </div>
               </div>
@@ -1187,12 +1401,30 @@ export const App: React.FC = () => {
                 <div className="transport-bar">
                   <div className="transport-left">
                     <button
+                      className="btn btn-secondary btn-icon-square"
+                      onClick={() => handleStepTrack(-1)}
+                      disabled={tracks.length <= 1}
+                      title="上一首"
+                    >
+                      <SkipBack size={16} />
+                    </button>
+
+                    <button
                       className="btn-play"
                       onClick={handleTogglePlay}
                       disabled={!activeBuffer}
                       title="播放 / 暫停 (Space)"
                     >
                       {snapshot.isPlaying ? <Pause size={20} /> : <Play size={20} />}
+                    </button>
+
+                    <button
+                      className="btn btn-secondary btn-icon-square"
+                      onClick={() => handleStepTrack(1)}
+                      disabled={tracks.length <= 1}
+                      title="下一首"
+                    >
+                      <SkipForward size={16} />
                     </button>
 
                     <button
@@ -1241,7 +1473,7 @@ export const App: React.FC = () => {
                       <span className="time-sep">/</span>
                       <span className="time-total">{formatTime(activeTrack.durationSec ?? 0, true)}</span>
                       {loopEnabled && snapshot.loopCount > 0 && (
-                        <span className="loop-counter">第 {snapshot.loopCount + 1} 輪循環中</span>
+                        <span className="loop-counter">第 {snapshot.loopCount + 1} 輪</span>
                       )}
                     </div>
 
@@ -1506,6 +1738,61 @@ export const App: React.FC = () => {
           )}
         </main>
       </div>
+
+      {/* 手機版固定底部迷你播放條（窄螢幕顯示） */}
+      {activeTrack && (
+        <div className="mobile-mini-player">
+          <div className="mobile-mini-progress">
+            <div className="mobile-mini-progress-fill" style={{ width: `${progressPct}%` }} />
+          </div>
+          <div className="mobile-mini-content">
+            <div
+              className="mobile-mini-info"
+              onClick={() => setMobileDrawerOpen(true)}
+            >
+              <strong className="mobile-mini-title">{activeTrack.name}</strong>
+              <span className="mobile-mini-time">
+                {formatTime(snapshot.currentTimeSec)} / {formatTime(activeTrack.durationSec ?? 0)}
+                {loopEnabled && snapshot.loopCount > 0 ? ` · 第 ${snapshot.loopCount + 1} 輪` : ''}
+              </span>
+            </div>
+            <div className="mobile-mini-actions">
+              <button
+                className="mobile-ctrl-btn"
+                onClick={() => handleStepTrack(-1)}
+                disabled={tracks.length <= 1}
+                aria-label="上一首"
+              >
+                <SkipBack size={18} />
+              </button>
+              <button
+                className="mobile-ctrl-btn mobile-ctrl-play"
+                onClick={handleTogglePlay}
+                disabled={!activeBuffer}
+                aria-label={snapshot.isPlaying ? '暫停' : '播放'}
+              >
+                {snapshot.isPlaying ? <Pause size={20} /> : <Play size={20} />}
+              </button>
+              <button
+                className="mobile-ctrl-btn"
+                onClick={() => handleStepTrack(1)}
+                disabled={tracks.length <= 1}
+                aria-label="下一首"
+              >
+                <SkipForward size={18} />
+              </button>
+              <button
+                className="mobile-ctrl-btn mobile-ctrl-accent"
+                onClick={handlePreviewSeam}
+                disabled={!activeBuffer || curEndSample <= curStartSample}
+                aria-label="試聽接點"
+              >
+                <Scissors size={17} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {isDragOver && (
         <div className="drop-overlay">
