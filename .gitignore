@@ -1,0 +1,21 @@
+# 依賴與建置產物
+node_modules/
+dist/
+release/
+*.tsbuildinfo
+
+# 測試與個人音檔（避免將大型或版權音訊提交至版本庫）
+*.mp3
+*.wav
+*.flac
+*.ogg
+*.m4a
+*.opus
+
+# 系統與編輯器暫存檔
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+.vscode/*
+!.vscode/extensions.json
